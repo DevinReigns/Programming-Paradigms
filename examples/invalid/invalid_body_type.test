@@ -1,0 +1,16 @@
+// Invalid example: request body must be a string literal.
+
+config {
+  base_url = "http://localhost:8080";
+}
+
+let username = "sarah";
+
+test InvalidBodyType {
+  POST "/api/login" {
+    header "Content-Type" = "application/json";
+    body = 123;
+  }
+  expect status = 200;
+  expect body contains "$username";
+}

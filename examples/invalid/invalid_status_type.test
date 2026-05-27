@@ -1,0 +1,11 @@
+// Invalid example: status expectations must use an integer literal.
+
+config {
+  base_url = "http://localhost:8080";
+}
+
+test InvalidStatusType {
+  GET "/api/ping";
+  expect status = "200";
+  expect body contains "pong";
+}

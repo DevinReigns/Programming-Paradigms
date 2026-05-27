@@ -1,0 +1,33 @@
+config {
+  base_url = "http://localhost:8080";
+  header "Accept" = "application/json";
+  header "Authorization" = "Bearer static-token-123";
+}
+
+let username = "sarah";
+let password = "p@ssw0rd";
+let userId = 42;
+
+test LoginReturnsToken {
+  POST "/api/login" {
+   DESCRIPTION "this is a comment"
+    header "Content-Type" = "application/json";
+    body = "{ \"username\": \"$username\", \"password\": \"$password\" }";
+  }
+
+  src/main/resources/lexer.flex (lines 87-119) — this block lists all reserved keywords (e.g., POST, BODY). Add another rule here that matches the literal DESCRIPTION and returns sym.DESCRIPTION so the lexer can emit that token when it sees DESCRIPTION "this is a comment" inside a POST block.
+
+  src/main/resources/parser.cup (line 224) — extend the terminal list to include DESCRIPTION. Without this, CUP won’t let you reference the new token in a grammar rule.
+
+  src/main/resources/parser.cup (lines 330-370) — the request_directive production already handles header and body entries. Add another alternative right next to them, e.g. | DESCRIPTION STRING_LITERAL SEMICOLON, and in its action either build a new AST node to hold the comment or ignore it (depending on how you plan to use the text). That’s the hook that allows DESCRIPTION "this is a comment"; to appear inside the braces of POST "/api/login" { … }.
+
+  After these edits, regenerate the lexer/parser (./gen.sh) and, if you created a new AST node for the description, update whatever downstream code (like JavaTestGenerator) needs to read it.
+
+
+      ;
+  src/main/resources/lexer.flex (lines 102-119) — add square-bracket token rules right next to the existing {/} rules so the lexer emits LBRACKET/RBRACKET.
+  src/main/resources/parser.cup (line 224) — extend the terminal list to include LBRACKET and RBRACKET, otherwise CUP won’t recognize the new tokens.
+  src/main/resources/parser.cup (line 382) (inside the POST STRING_LITERAL … productions) — add a second POST clause that matches POST "…" [ request_directives ] and calls the same buildRequest action as the brace version.
+
+  src/main/resources/lexer.flex — add a rule so the literal DESCRIPTION emits a new sym.DESCRIPTION token.
+  src/main/resources/parser.cup — declare that DESCRIPTION terminal and extend the test_case rule to demand DESCRIPTION "this is a comment"; before the test steps, passing the string to the AST constructor.

@@ -1,0 +1,11 @@
+// Invalid example: requests must end with a semicolon.
+
+config {
+  base_url = "http://localhost:8080";
+}
+
+test MissingSemicolon {
+  GET "/api/users"
+  expect status = 200;
+  expect body contains "id";
+}

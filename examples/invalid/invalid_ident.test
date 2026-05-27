@@ -1,0 +1,13 @@
+// Invalid example: identifier names cannot start with a digit.
+
+config {
+  base_url = "http://localhost:8080";
+}
+
+let 2bad = "oops";
+
+test InvalidIdent {
+  GET "/api/ping";
+  expect status = 200;
+  expect body contains "pong";
+}

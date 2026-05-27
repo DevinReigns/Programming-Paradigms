@@ -1,0 +1,522 @@
+package dsl.gen;
+
+import java.util.ArrayList;
+import java.util.List;
+import dsl.ast.Config;
+import dsl.ast.ExpectBodyContains;
+import dsl.ast.ExpectHeaderContains;
+import dsl.ast.ExpectHeaderEquals;
+import dsl.ast.ExpectStatus;
+import dsl.ast.ExpectStatusRange;
+import dsl.ast.Expectation;
+import dsl.ast.Header;
+import dsl.ast.HttpMethod;
+import dsl.ast.LetStatement;
+import dsl.ast.LiteralValue;
+import dsl.ast.Program;
+import dsl.ast.RequestStep;
+import dsl.ast.TestCase;
+import dsl.ast.TestStep;
+import dsl.util.ParseException;
+import java_cup.runtime.ComplexSymbolFactory;
+import java_cup.runtime.ComplexSymbolFactory.ComplexSymbol;
+import java_cup.runtime.Symbol;
+
+parser code {:
+    @Override
+    public void report_error(String message, Object info) {
+        throw buildParseException(message, info);
+    }
+
+    @Override
+    public void report_fatal_error(String message, Object info) {
+        throw buildParseException(message, info);
+    }
+
+    @Override
+    public void syntax_error(Symbol cur_token) {
+        if (cur_token instanceof ComplexSymbol symbol) {
+            if (cur_token.sym == sym.EXPECT) {
+                throw new ParseException("Line " + symbol.getLeft().getLine() + ": expected ';' after request",
+                        symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+            }
+        }
+        throw buildParseException("Syntax error", cur_token);
+    }
+
+    private ParseException buildParseException(String message, Object info) {
+        int line = -1;
+        int column = -1;
+        if (info instanceof ComplexSymbol symbol) {
+            line = symbol.getLeft().getLine();
+            column = symbol.getLeft().getColumn();
+        }
+        return new ParseException(message, line, column);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T valueAt(java.util.Stack stack, int top, int offset) {
+        return (T) ((java_cup.runtime.Symbol) stack.elementAt(top - offset)).value;
+    }
+:};
+
+action code {:
+    private Program buildProgram(Config config, java.util.List letsRaw, java.util.List testsRaw) {
+        java.util.List<LetStatement> lets = new java.util.ArrayList<>();
+        for (Object item : letsRaw) {
+            lets.add((LetStatement) item);
+        }
+        java.util.List<TestCase> tests = new java.util.ArrayList<>();
+        for (Object item : testsRaw) {
+            tests.add((TestCase) item);
+        }
+        if (tests.isEmpty()) {
+            throw new ParseException("Program must contain at least one test", -1, -1);
+        }
+        return new Program(config, lets, tests);
+    }
+
+    private Config buildConfig(java.util.List entriesRaw) {
+        String baseUrl = null;
+        java.util.List<Header> headers = new java.util.ArrayList<>();
+        for (Object entry : entriesRaw) {
+            if (entry instanceof BaseUrlEntry baseUrlEntry) {
+                if (baseUrl != null) {
+                    throw new ParseException("Line " + baseUrlEntry.line() + ": duplicate base_url entry",
+                            baseUrlEntry.line(), baseUrlEntry.column());
+                }
+                baseUrl = baseUrlEntry.value();
+            } else if (entry instanceof Header header) {
+                headers.add(header);
+            } else {
+                throw new IllegalStateException("Unsupported config entry: " + entry);
+            }
+        }
+        if (baseUrl == null) {
+            baseUrl = Config.DEFAULT_BASE_URL;
+        }
+        return new Config(baseUrl, headers);
+    }
+
+    private RequestStep buildRequest(HttpMethod method,
+                                     String path,
+                                     java.util.List directivesRaw,
+                                     int line,
+                                     int column) {
+        java.util.List<Header> headers = new java.util.ArrayList<>();
+        String body = null;
+        for (Object directive : directivesRaw) {
+            if (directive instanceof Header header) {
+                headers.add(header);
+            } else if (directive instanceof RequestBodyEntry bodyEntry) {
+                if (body != null) {
+                    throw new ParseException("Line " + bodyEntry.line() + ": only one body is allowed per request",
+                            bodyEntry.line(), bodyEntry.column());
+                }
+                body = bodyEntry.value();
+            } else {
+                throw new IllegalStateException("Unsupported request directive: " + directive);
+            }
+        }
+        if (body != null && (method == HttpMethod.GET || method == HttpMethod.DELETE)) {
+            throw new ParseException("Line " + line + ": " + method + " requests cannot include a body", line, column);
+        }
+        return new RequestStep(method, path, headers, body, line, column);
+    }
+
+    private void validateTestCase(String name,
+                                  java.util.List<TestStep> steps,
+                                  ComplexSymbol testSymbol) {
+        int requestCount = 0;
+        int expectationCount = 0;
+        boolean seenExpectation = false;
+        Expectation lastExpectation = null;
+        for (TestStep step : steps) {
+            if (step instanceof RequestStep) {
+                if (seenExpectation) {
+                    throw new ParseException("Line " + step.line()
+                            + ": expected assertions after previous assertions, found additional request",
+                            step.line(), step.column());
+                }
+                requestCount++;
+            } else if (step instanceof Expectation expectation) {
+                if (requestCount == 0) {
+                    throw new ParseException("Line " + expectation.line()
+                            + ": expected HTTP request before assertion in test '" + name + "'",
+                            expectation.line(), expectation.column());
+                }
+                seenExpectation = true;
+                expectationCount++;
+                lastExpectation = expectation;
+            }
+        }
+        if (requestCount == 0) {
+            int line = testSymbol.getLeft().getLine();
+            int column = testSymbol.getLeft().getColumn();
+            throw new ParseException("Line " + line + ": test '" + name + "' must contain at least one request",
+                    line, column);
+        }
+        if (expectationCount < 2) {
+            int line = lastExpectation != null ? lastExpectation.line() : testSymbol.getLeft().getLine();
+            int column = lastExpectation != null ? lastExpectation.column() : testSymbol.getLeft().getColumn();
+            throw new ParseException("Line " + line + ": test '" + name + "' must contain at least two assertions",
+                    line, column);
+        }
+    }
+
+    private ComplexSymbol symbolAt(java.util.Stack stack, int top, int offset) {
+        return (ComplexSymbol) stack.elementAt(top - offset);
+    }
+
+    private Expectation invalidStatusLiteral(ComplexSymbol symbol) {
+        throw new ParseException("Line " + symbol.getLeft().getLine()
+                + ": expected NUMBER for status assertion",
+                symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+    }
+
+    private ParseException expectedIdentAfterLet(ComplexSymbol symbol) {
+        int line = symbol.getLeft().getLine();
+        int column = symbol.getLeft().getColumn();
+        return new ParseException("Line " + line + ": expected IDENT after 'let'", line, column);
+    }
+
+    private ParseException expectedStringAfterBody(ComplexSymbol symbol) {
+        int line = symbol.getLeft().getLine();
+        int column = symbol.getLeft().getColumn();
+        return new ParseException("Line " + line + ": expected STRING after 'body ='", line, column);
+    }
+
+    private ParseException expectedSemicolonAfterRequest(ComplexSymbol symbol) {
+        int line = symbol.getLeft().getLine();
+        int column = symbol.getLeft().getColumn();
+        return new ParseException("Line " + line + ": expected ';' after request", line, column);
+    }
+
+    private LetStatement failIdentAfterLet(ComplexSymbol symbol) {
+        throw expectedIdentAfterLet(symbol);
+    }
+
+    private Object failBodyString(ComplexSymbol symbol) {
+        throw expectedStringAfterBody(symbol);
+    }
+
+    private java.util.List failRequestTerminator(ComplexSymbol symbol) {
+        throw expectedSemicolonAfterRequest(symbol);
+    }
+
+    private RequestStep failRequestStepTerminators(ComplexSymbol symbol) {
+        throw expectedSemicolonAfterRequest(symbol);
+    }
+
+    private record BaseUrlEntry(String value, int line, int column) {
+    }
+
+    private record RequestBodyEntry(String value, int line, int column) {
+    }
+:};
+
+terminal CONFIG, LET, TEST, EXPECT, STATUS, HEADER, BODY, CONTAINS, BASE_URL, IN;
+terminal GET, POST, PUT, DELETE;
+terminal String STRING_LITERAL;
+terminal String MULTILINE_STRING_LITERAL;
+terminal Integer INTEGER_LITERAL;
+terminal String IDENTIFIER;
+terminal ASSIGN, LBRACE, RBRACE, SEMICOLON, RANGE;
+
+non terminal Program program;
+non terminal Config opt_config;
+non terminal java.util.List config_entries;
+non terminal Object config_entry;
+non terminal java.util.List let_section;
+non terminal LetStatement let_statement;
+non terminal LiteralValue literal_value;
+non terminal java.util.List test_section;
+non terminal TestCase test_case;
+non terminal java.util.List test_steps;
+non terminal TestStep test_step;
+non terminal RequestStep request_step;
+non terminal java.util.List request_directives;
+non terminal Object request_directive;
+non terminal java.util.List request_block_opt;
+non terminal Expectation expectation_step;
+
+program ::= opt_config let_section test_section
+    {:
+        Config configValue = valueAt(CUP$Parser$stack, CUP$Parser$top, 2);
+        java.util.List letsRaw = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        java.util.List testsRaw = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        RESULT = buildProgram(configValue, letsRaw, testsRaw);
+     :}
+    ;
+
+opt_config ::= CONFIG LBRACE config_entries RBRACE
+    {:
+        java.util.List entries = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        RESULT = buildConfig(entries);
+     :}
+    | /* empty */
+    {: RESULT = Config.defaultConfig(); :}
+    ;
+
+config_entries ::= config_entries config_entry
+    {:
+        java.util.List list = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        Object entry = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        list.add(entry);
+        RESULT = list;
+     :}
+    | /* empty */
+    {: RESULT = new java.util.ArrayList(); :}
+    ;
+
+config_entry ::= BASE_URL ASSIGN STRING_LITERAL SEMICOLON
+    {:
+        String value = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        RESULT = new BaseUrlEntry(value, symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    | HEADER STRING_LITERAL ASSIGN STRING_LITERAL SEMICOLON
+    {:
+        String name = valueAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        String value = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        RESULT = new Header(name, value);
+     :}
+    ;
+
+let_section ::= let_section let_statement
+    {:
+        java.util.List list = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        LetStatement let = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        list.add(let);
+        RESULT = list;
+     :}
+    | /* empty */
+    {: RESULT = new java.util.ArrayList(); :}
+    ;
+
+let_statement ::= LET IDENTIFIER ASSIGN literal_value SEMICOLON
+    {:
+        String name = valueAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        LiteralValue value = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        RESULT = new LetStatement(name, value);
+     :}
+    | LET INTEGER_LITERAL IDENTIFIER ASSIGN literal_value SEMICOLON
+    {:
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 4);
+        RESULT = failIdentAfterLet(symbol);
+     :}
+    | LET error ASSIGN literal_value SEMICOLON
+    {:
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        RESULT = failIdentAfterLet(symbol);
+     :}
+    ;
+
+literal_value ::= STRING_LITERAL
+    {:
+        String value = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        RESULT = new LiteralValue.StringLiteral(value);
+     :}
+    | INTEGER_LITERAL
+    {:
+        Integer value = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        RESULT = new LiteralValue.IntLiteral(value);
+     :}
+    ;
+
+request_directives ::= request_directives request_directive
+    {:
+        java.util.List list = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        Object directive = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        list.add(directive);
+        RESULT = list;
+     :}
+    | /* empty */
+    {: RESULT = new java.util.ArrayList(); :}
+    ;
+
+request_directive ::= HEADER STRING_LITERAL ASSIGN STRING_LITERAL SEMICOLON
+    {:
+        String name = valueAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        String value = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        RESULT = new Header(name, value);
+     :}
+    | BODY ASSIGN STRING_LITERAL SEMICOLON
+    {:
+        String value = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        RESULT = new RequestBodyEntry(value, symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+
+    | BODY ASSIGN MULTILINE_STRING_LITERAL SEMICOLON
+    {:
+        String value = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        RESULT = new RequestBodyEntry(value, symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    | BODY ASSIGN INTEGER_LITERAL SEMICOLON
+    {:
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        RESULT = failBodyString(symbol);
+     :}
+    | BODY ASSIGN IDENTIFIER SEMICOLON
+    {:
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        RESULT = failBodyString(symbol);
+     :}
+    | BODY ASSIGN error SEMICOLON
+    {:
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        RESULT = failBodyString(symbol);
+     :}
+    ;
+request_block_opt ::= SEMICOLON
+    {:
+        RESULT = new java.util.ArrayList();
+     :}
+    | LBRACE request_directives RBRACE
+    {:
+        java.util.List list = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        RESULT = list;
+     :}
+    | error
+    {:
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        RESULT = failRequestTerminator(symbol);
+     :}
+    ;
+
+request_step ::= GET STRING_LITERAL SEMICOLON
+    {:
+        String path = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 2);
+        RESULT = buildRequest(HttpMethod.GET, path, new java.util.ArrayList(),
+                symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    | GET STRING_LITERAL error
+    {:
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        RESULT = failRequestStepTerminators(symbol);
+     :}
+    | DELETE STRING_LITERAL SEMICOLON
+    {:
+        String path = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 2);
+        RESULT = buildRequest(HttpMethod.DELETE, path, new java.util.ArrayList(),
+                symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    | DELETE STRING_LITERAL error
+    {:
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        RESULT = failRequestStepTerminators(symbol);
+     :}
+    | POST STRING_LITERAL request_block_opt
+    {:
+        String path = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        java.util.List directives = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 2);
+        RESULT = buildRequest(HttpMethod.POST, path, directives,
+                symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    | PUT STRING_LITERAL request_block_opt
+    {:
+        String path = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        java.util.List directives = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 2);
+        RESULT = buildRequest(HttpMethod.PUT, path, directives,
+                symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    ;
+
+test_steps ::= test_steps test_step
+    {:
+        java.util.List list = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        TestStep step = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        list.add(step);
+        RESULT = list;
+     :}
+    | /* empty */
+    {: RESULT = new java.util.ArrayList(); :}
+    ;
+
+test_step ::= request_step
+    {:
+        TestStep step = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        RESULT = step;
+     :}
+    | expectation_step
+    {:
+        TestStep step = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        RESULT = step;
+     :}
+    ;
+
+test_case ::= TEST IDENTIFIER LBRACE test_steps RBRACE
+    {:
+        String name = valueAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        java.util.List<TestStep> steps = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 4);
+        validateTestCase(name, steps, symbol);
+        RESULT = new TestCase(name, steps, symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    ;
+
+test_section ::= test_section test_case
+    {:
+        java.util.List list = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        TestCase test = valueAt(CUP$Parser$stack, CUP$Parser$top, 0);
+        list.add(test);
+        RESULT = list;
+     :}
+    | /* empty */
+    {: RESULT = new java.util.ArrayList(); :}
+    ;
+
+expectation_step ::= EXPECT STATUS ASSIGN INTEGER_LITERAL SEMICOLON
+    {:
+        Integer status = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 4);
+        RESULT = new ExpectStatus(status, symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    | EXPECT STATUS ASSIGN STRING_LITERAL SEMICOLON
+    {:
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 4);
+        RESULT = invalidStatusLiteral(symbol);
+     :}
+    | EXPECT STATUS IN INTEGER_LITERAL RANGE INTEGER_LITERAL SEMICOLON
+    {:
+        Integer lower = valueAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        Integer upper = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 6);
+        if (lower > upper) {
+            throw new ParseException("Line " + symbol.getLeft().getLine()
+                    + ": status range lower bound must be <= upper bound",
+                    symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+        }
+        RESULT = new ExpectStatusRange(lower, upper,
+                symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    | EXPECT HEADER STRING_LITERAL ASSIGN STRING_LITERAL SEMICOLON
+    {:
+        String headerName = valueAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        String expected = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 5);
+        RESULT = new ExpectHeaderEquals(headerName, expected,
+                symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    | EXPECT HEADER STRING_LITERAL CONTAINS STRING_LITERAL SEMICOLON
+    {:
+        String headerName = valueAt(CUP$Parser$stack, CUP$Parser$top, 3);
+        String expected = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 5);
+        RESULT = new ExpectHeaderContains(headerName, expected,
+                symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    | EXPECT BODY CONTAINS STRING_LITERAL SEMICOLON
+    {:
+        String expected = valueAt(CUP$Parser$stack, CUP$Parser$top, 1);
+        ComplexSymbol symbol = symbolAt(CUP$Parser$stack, CUP$Parser$top, 4);
+        RESULT = new ExpectBodyContains(expected,
+                symbol.getLeft().getLine(), symbol.getLeft().getColumn());
+     :}
+    ;

@@ -1,0 +1,13 @@
+config {
+  base_url = "http://localhost:8080";
+  header "Authorization" = "Bearer static-token-123";
+}
+
+let query = "sarah";
+
+test SearchUsers {
+  GET "/api/users?query=$query";
+  expect status in 200..299;
+  expect header "Content-Type" contains "json";
+  expect body contains "$query";
+}

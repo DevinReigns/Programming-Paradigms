@@ -1,0 +1,26 @@
+config {
+  base_url = "http://localhost:8080";
+  header "Accept" = "application/json";
+  header "Authorization" = "Bearer static-token-123";
+}
+
+let username = "sarah";
+let password = "p@ssw0rd";
+let userId = 42;
+
+test LoginReturnsToken {
+  POST "/api/login" {
+    header "Content-Type" = "application/json";
+    body = "{ \"username\": \"$username\", \"password\": \"$password\" }";
+  }
+  expect status = 200;
+  expect header "Content-Type" contains "json";
+  expect body contains "\"token\"";
+}
+
+test FetchCurrentUser {
+  GET "/api/users/$userId";
+  expect status = 200;
+  expect header "Content-Type" contains "json";
+  expect body contains "\"id\":$userId";
+}

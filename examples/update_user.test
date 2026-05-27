@@ -1,0 +1,22 @@
+config {
+  base_url = "http://localhost:8080";
+  header "Content-Type" = "application/json";
+}
+
+let userId = 42;
+let newEmail = "new-email@example.com";
+
+test UpdateUserEmail {
+  PUT "/api/users/$userId" {
+    body = "{ \"email\": \"$newEmail\" }";
+  }
+  expect status = 200;
+  expect header "Content-Type" contains "json";
+  expect body contains "$newEmail";
+}
+
+test DeleteUser {
+  DELETE "/api/users/$userId";
+  expect status = 204;
+  expect body contains "";
+}
